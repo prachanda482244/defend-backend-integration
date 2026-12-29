@@ -13,7 +13,11 @@ import axios from "axios";
 import { RECURRING_MATCH } from "../utils/cycle.js";
 import { resolveRemixUrl } from "../utils/remixUrl.js";
 import { OrderModel, RenewalLogModel } from "../model/orderModel.js";
-import { flushPendingSheets, appendRowsBatch } from "../utils/sheet.js";
+import {
+  flushPendingSheets,
+  appendRowsBatch,
+  sheetKeyOf,
+} from "../utils/sheet.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 
@@ -117,6 +121,11 @@ export const reconcile = asyncHandler(async (req, res) => {
           productId: o.productId,
           subscription: o.subscription,
           flag: o.source === "Defent La" ? "defentLA" : "defentWeho",
+          // ++ carried so a retried order keeps its real city, tags and note ++
+          mailingCity: o.mailingCity || "",
+          eligibility: o.eligibility || "resident",
+          workplaceAddress: o.workplace?.matchedAddress || o.workplace?.address || "",
+          workplaceName: o.workplace?.name || "",
           isRenewal: false,
           demographics: o.demographics || {},
         },
@@ -158,6 +167,11 @@ export const reconcile = asyncHandler(async (req, res) => {
           productId: o.productId,
           subscription: RECURRING_MATCH,
           flag: o.source === "Defent La" ? "defentLA" : "defentWeho",
+          // ++ carried so a retried order keeps its real city, tags and note ++
+          mailingCity: o.mailingCity || "",
+          eligibility: o.eligibility || "resident",
+          workplaceAddress: o.workplace?.matchedAddress || o.workplace?.address || "",
+          workplaceName: o.workplace?.name || "",
           isRenewal: true,
           demographics: o.demographics || {},
         },
@@ -201,7 +215,10 @@ export const syncOne = asyncHandler(async (req, res) => {
   // ----- SHEET -----
   if (target === "sheet" || target === "both") {
     try {
-      await appendRowsBatch([{ order, when: order.createdAt }], flag);
+      await appendRowsBatch(
+        [{ order, when: order.createdAt }],
+        sheetKeyOf(order, flag),
+      );
       await OrderModel.updateOne(
         { _id: order._id },
         {
@@ -246,6 +263,11 @@ export const syncOne = asyncHandler(async (req, res) => {
           productId: order.productId,
           subscription: order.subscription,
           flag,
+          // ++ carried so a retried order keeps its real city, tags and note ++
+          mailingCity: order.mailingCity || "",
+          eligibility: order.eligibility || "resident",
+          workplaceAddress: order.workplace?.matchedAddress || order.workplace?.address || "",
+          workplaceName: order.workplace?.name || "",
           isRenewal: false,
           demographics: order.demographics || {},
         },

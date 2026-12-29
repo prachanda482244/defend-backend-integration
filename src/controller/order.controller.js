@@ -5,7 +5,6 @@ import { sendOrderOnTheWay } from "../utils/orderOntheWay.js";
 import { appendMonthly, backfillMonthlySheet } from "../utils/monthlySheet.js";
 import {
   areAddressLinesSame,
-  isWestHollywoodOK,
   isLosAngelesOK,
   validateUSAddress,
   validateAddressWithZipFallback,
@@ -33,6 +32,14 @@ import {
 } from "../validators/address.js";
 import { normalizeLine2 } from "../utils/normalizeAddress.js";
 import { appendSingleAndMark } from "../utils/sheet.js";
+import {
+  checkWehoStreetAddress,
+  wehoStreetMessage,
+} from "../utils/wehoStreetList.js";
+import {
+  milesFromWehoCityHall,
+  WORKPLACE_MAX_MILES,
+} from "../utils/distance.js";
 
 const cycleKeyFor = (order) =>
   (order.lastRenewAt ?? order.createdAt ?? new Date())
@@ -202,6 +209,11 @@ const createOrder = asyncHandler(async (req, res) => {
     wehoHearAboutUs,
     flag = "defentWeho",
     isRenewal = false,
+    // ++ Work in West Hollywood (WordPress /work-in-west-hollywood/) ++
+    eligibility: _eligibility = "resident",
+    workplaceAddress: _workplaceAddress = "",
+    workplaceName: _workplaceName = "",
+    city: _homeCity = "",
   } = req?.body || {};
 
   // ---- common required-field check (unchanged) ----
@@ -441,19 +453,131 @@ const createOrder = asyncHandler(async (req, res) => {
   }
 
   const isLA = flag === "defentLA";
-  const city = isLA ? "Los Angeles" : "West Hollywood";
+
+  /* ================================================================ *
+   *  ++ WEST HOLLYWOOD STREET LIST ++
+   *
+   *  Defent WEHO eligibility is decided ONLY by the City of West
+   *  Hollywood street address list (config/wehoStreets.js) — client rule.
+   *    resident  -> the HOME address must be on the list
+   *    workplace -> the WORKPLACE address must be on the list, and the
+   *                 home must be within WORKPLACE_MAX_MILES of City Hall
+   *                 (checked after the Census geocode below)
+   *  Defent LA is untouched: it still uses the Census City-of-LA gate.
+   * ================================================================ */
+  const isWorkplace = !isLA && _eligibility === "workplace";
+  const homeCity = String(_homeCity || "").trim().slice(0, 80);
+  let workplaceCheck = null;
+  let wehoHomeCheck = null;
+
+  if (!isLA && _eligibility === "workplace" && flag !== "defentWeho") {
+    return res
+      .status(200)
+      .json(new ApiResponse(400, null, "Invalid program for a workplace order."));
+  }
+  if (isLA && _eligibility === "workplace") {
+    return res
+      .status(200)
+      .json(
+        new ApiResponse(400, null, "Workplace eligibility is only available for West Hollywood."),
+      );
+  }
+
+  if (isWorkplace) {
+    workplaceCheck = checkWehoStreetAddress(_workplaceAddress);
+    if (!workplaceCheck.ok) {
+      const msg = wehoStreetMessage(workplaceCheck, { workplace: true });
+      await saveErrorLog({
+        module: "createOrder",
+        stage: "workplace_street_list",
+        level: "warning",
+        message: msg,
+        statusCode: 400,
+        request: buildReqInfo(req),
+        context: { email, productId, subscription, flag, eligibility: "workplace" },
+        meta: { workplaceAddress: _workplaceAddress, check: workplaceCheck },
+      });
+      return res.status(200).json(new ApiResponse(400, null, msg));
+    }
+  } else if (!isLA) {
+    wehoHomeCheck = checkWehoStreetAddress(line1);
+    if (!wehoHomeCheck.ok) {
+      const msg = wehoStreetMessage(wehoHomeCheck);
+      logFailure({ reason: msg, request: req?.body });
+      await saveErrorLog({
+        module: "createOrder",
+        stage: "service_area_check",
+        level: "warning",
+        message: msg,
+        statusCode: 400,
+        request: buildReqInfo(req),
+        context: {
+          email,
+          productId,
+          subscription,
+          flag,
+          detail: `WeHo street list: ${wehoHomeCheck.reason}`,
+        },
+        meta: { streetAddress: line1, check: wehoHomeCheck },
+      });
+      return res.status(200).json(new ApiResponse(400, null, msg));
+    }
+  }
+
+  /* City hint for Census. Workers live anywhere within 30 miles, so use the
+     city they typed; the ladder still drops it if Census can't use it. */
+  const city = isLA
+    ? "Los Angeles"
+    : isWorkplace
+      ? homeCity || "Los Angeles"
+      : "West Hollywood";
   const oneLine = `${line1}, ${city}, CA ${String(postCode).slice(0, 5)}`;
 
-  const v = await validateAddressWithZipFallback(oneLine, {
+  let v = await validateAddressWithZipFallback(oneLine, {
     postCode,
     isLA,
     city,
     line1,
   });
+
+  /* ++ WEHO RESIDENT ON THE STREET LIST ++
+   * The list is the only eligibility rule, so Census failing to find (or
+   * disagreeing about) an address that IS on the list must not reject the
+   * customer. Census is only used to normalise the address and get
+   * coordinates; without a match we keep the address as typed. */
+  if (!v?.ok && wehoHomeCheck?.ok) {
+    await saveErrorLog({
+      module: "createOrder",
+      stage: "census_unmatched_on_street_list",
+      level: "info",
+      message: "Census could not verify a WeHo street-list address — accepted as typed",
+      statusCode: 200,
+      request: buildReqInfo(req),
+      context: { email, productId, subscription, flag, reason: v?.reason || "" },
+      meta: { inputAddress: oneLine, check: wehoHomeCheck },
+    });
+    v = {
+      ok: true,
+      fallback: true,
+      normalized:
+        `${line1}, WEST HOLLYWOOD, CA, ${String(postCode).slice(0, 5)}`.toUpperCase(),
+      components: {
+        city: "West Hollywood",
+        state: "CA",
+        zip5: String(postCode).slice(0, 5),
+      },
+      place: "",
+      placeRaw: "",
+      coordinates: null,
+    };
+  }
+
   if (!v?.ok) {
     const areaMsg = isLA
       ? "The address must be located within Los Angeles, CA."
-      : "The address must be located within West Hollywood, CA.";
+      : isWorkplace
+        ? "We couldn't verify your home address. Please check the street, city and ZIP code and try again."
+        : "The address must be located within West Hollywood, CA.";
 
     /* ++ CHANGED ++  Tell the customer what actually went wrong.
      *
@@ -509,7 +633,11 @@ const createOrder = asyncHandler(async (req, res) => {
    * repo — so it did exactly the thing it was written to prevent.
    *
    * Fail closed unless someone explicitly opts in to auto-shipping them. */
-  if (v?.needsReview && process.env.SHIP_UNVERIFIED_ADDRESS !== "true") {
+  if (
+    v?.needsReview &&
+    !wehoHomeCheck?.ok && // a WeHo street-list address needs no Census verdict
+    process.env.SHIP_UNVERIFIED_ADDRESS !== "true"
+  ) {
     const msg =
       "We couldn't verify your address right now — our address service is temporarily unavailable. Please try again in a few minutes.";
     await saveErrorLog({
@@ -534,7 +662,58 @@ const createOrder = asyncHandler(async (req, res) => {
    *   address is in West Hollywood + customer typed a bad ZIP  -> ACCEPT
    *   address is in Los Angeles    + customer typed a WeHo ZIP -> REJECT
    */
-  const serviceAreaOK = isLA ? isLosAngelesOK(v) : isWestHollywoodOK(v);
+  /* ++ WEHO ++  The street list already decided (above). For a workplace
+   * order the HOME must instead be within WORKPLACE_MAX_MILES of West
+   * Hollywood City Hall, measured from the Census coordinates. */
+  let distanceMiles = null;
+  if (isWorkplace) {
+    if (!v?.coordinates || !Number.isFinite(v.coordinates.y)) {
+      const msg =
+        "We couldn't verify your home address. Please check the street, city and ZIP code and try again.";
+      await saveErrorLog({
+        module: "createOrder",
+        stage: "workplace_home_unverified",
+        level: "warning",
+        message: msg,
+        statusCode: 400,
+        request: buildReqInfo(req),
+        context: { email, productId, subscription, flag, eligibility: "workplace" },
+        meta: { inputAddress: oneLine, validatorResponse: v || null },
+      });
+      return res.status(200).json(new ApiResponse(400, null, msg));
+    }
+
+    distanceMiles = milesFromWehoCityHall({
+      lat: v.coordinates.y, // Census: y = latitude
+      lng: v.coordinates.x, // Census: x = longitude
+    });
+
+    if (distanceMiles > WORKPLACE_MAX_MILES) {
+      const msg = `Your home address must be within ${WORKPLACE_MAX_MILES} miles of West Hollywood to order through your workplace. This address is about ${Math.round(distanceMiles)} miles away.`;
+      await saveErrorLog({
+        module: "createOrder",
+        stage: "workplace_distance_check",
+        level: "warning",
+        message: msg,
+        statusCode: 400,
+        request: buildReqInfo(req),
+        context: {
+          email,
+          productId,
+          subscription,
+          flag,
+          eligibility: "workplace",
+          distanceMiles,
+          maxMiles: WORKPLACE_MAX_MILES,
+        },
+        meta: { inputAddress: oneLine, matchedAddress: v?.normalized || "" },
+      });
+      return res.status(200).json(new ApiResponse(400, null, msg));
+    }
+  }
+
+  // Defent LA keeps the Census City-of-LA boundary gate (unchanged).
+  const serviceAreaOK = isLA ? isLosAngelesOK(v) : true;
   if (!serviceAreaOK) {
     const msg = isLA
       ? "The address must be located within the City of Los Angeles, CA."
@@ -758,8 +937,22 @@ const createOrder = asyncHandler(async (req, res) => {
       lng: v?.coordinates?.x ?? null, // Census: x = longitude
       place: v?.placeRaw || "",
       boundaryCheck: "pass", // only passing addresses reach this point
+      // ++ which rule passed: LA census boundary / WeHo street list / 30-mile worker rule
+      rule: isLA ? "census_la" : isWorkplace ? "weho_workplace" : "weho_street_list",
     },
     source: flag === "defentLA" ? "Defent La" : "Defent Weho",
+    eligibility: isWorkplace ? "workplace" : "resident",
+    ...(isWorkplace
+      ? {
+          workplace: {
+            address: String(_workplaceAddress).trim().slice(0, 120),
+            matchedAddress: workplaceCheck?.matchedAddress || "",
+            name: String(_workplaceName || "").trim().slice(0, 120),
+            listStatus: workplaceCheck?.status || "",
+          },
+          distanceMiles,
+        }
+      : {}),
     demographics: {
       age: age || "",
       gender: gender || "",
@@ -1609,12 +1802,47 @@ const validateAddressOnly = asyncHandler(async (req, res) => {
   const city = isLA ? "Los Angeles" : "West Hollywood";
   const oneLine = `${line1}, ${city}, CA ${String(postCode).slice(0, 5)}`;
 
+  /* ++ WEHO ++  Same rule as createOrder: the City of West Hollywood street
+     list decides. Census below is only for the normalised address,
+     coordinates and the household check. */
+  const streetCheck = isLA ? null : checkWehoStreetAddress(line1);
+  if (streetCheck && !streetCheck.ok) {
+    return fail("outside_service_area", wehoStreetMessage(streetCheck), {
+      program: "Defent WEHO",
+      streetList: streetCheck,
+      typedZip: String(postCode).slice(0, 5),
+    });
+  }
+
   const v = await validateAddressWithZipFallback(oneLine, {
     postCode,
     isLA,
     city,
     line1,
   });
+
+  if (!v?.ok && streetCheck?.ok) {
+    const message = `Eligible — on the City of West Hollywood street list (${streetCheck.matchedAddress}${streetCheck.status === "partial" ? ", partially in West Hollywood" : ""}). Census could not match it, so it will be saved as typed.`;
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          eligible: true,
+          program: "Defent WEHO",
+          normalized: oneLine.toUpperCase(),
+          municipality: "(not matched by Census)",
+          mailingCity: "West Hollywood",
+          coordinates: null,
+          typedZip: String(postCode).slice(0, 5),
+          matchedZip: "",
+          streetList: streetCheck,
+          household: { blocked: false },
+          message,
+        },
+        message,
+      ),
+    );
+  }
 
   if (!v?.ok) {
     const msg =
@@ -1630,7 +1858,7 @@ const validateAddressOnly = asyncHandler(async (req, res) => {
     return fail(v?.reason || "unverified", msg, { transient: !!v?.transient });
   }
 
-  const serviceAreaOK = isLA ? isLosAngelesOK(v) : isWestHollywoodOK(v);
+  const serviceAreaOK = isLA ? isLosAngelesOK(v) : Boolean(streetCheck?.ok);
   const place = v?.placeRaw || "(no municipality)";
   const mailingCity = String(v?.components?.city || city)
     .toLowerCase()
@@ -1673,8 +1901,11 @@ const validateAddressOnly = asyncHandler(async (req, res) => {
     typedZip: String(postCode).slice(0, 5),
     matchedZip: v?.components?.zip5 || "",
     household,
+    ...(streetCheck ? { streetList: streetCheck } : {}),
     message: serviceAreaOK
-      ? `Eligible — inside the City of ${city}. Ship-to city: ${mailingCity}.`
+      ? isLA
+        ? `Eligible — inside the City of ${city}. Ship-to city: ${mailingCity}.`
+        : `Eligible — on the City of West Hollywood street list (${streetCheck.matchedAddress}${streetCheck.status === "partial" ? ", partially in West Hollywood" : ""}). Ship-to city: ${mailingCity}.`
       : serviceAreaReason(v, isLA),
   };
 

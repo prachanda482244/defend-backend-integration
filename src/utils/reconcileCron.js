@@ -143,6 +143,11 @@ const basePayload = (o) => ({
   productId: o.productId,
   subscription: o.subscription,
   flag: flagOf(o),
+  // ++ carried so a retried order keeps its real city, tags and note ++
+  mailingCity: o.mailingCity || "",
+  eligibility: o.eligibility || "resident",
+  workplaceAddress: o.workplace?.matchedAddress || o.workplace?.address || "",
+  workplaceName: o.workplace?.name || "",
   demographics: {
     age: o.demographics?.age || "",
     gender: o.demographics?.gender || "",

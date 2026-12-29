@@ -96,7 +96,32 @@ function getClient(type) {
   return _clients[type];
 }
 
+/* ++ WORK IN WEST HOLLYWOOD ++
+ * Workplace orders get their OWN tab inside the WEHO spreadsheet, so the
+ * existing "Orders" tabs (and their columns) never change.
+ *
+ * Sheet key: "defentLA" | "defentWeho" | WORKPLACE_SHEET_KEY
+ * sheetKeyOf(order) picks it from the stored order. */
+export const WORKPLACE_SHEET_KEY = "wehoWorkplace";
+const WORKPLACE_TAB = process.env.WEHO_WORKPLACE_TAB || "WEHO Workplace";
+
+export function sheetKeyOf(order, flag) {
+  if (order?.eligibility === "workplace") return WORKPLACE_SHEET_KEY;
+  if (flag) return flag;
+  return order?.source === "Defent La" ? "defentLA" : "defentWeho";
+}
+
 function getSheetConfig(flag) {
+  if (flag === WORKPLACE_SHEET_KEY) {
+    if (!process.env.SPREADSHEET_ID_WEHO)
+      throw new Error("Missing env variable: SPREADSHEET_ID_WEHO");
+    return {
+      sheets: getClient("WEHO"),
+      spreadsheetId: process.env.SPREADSHEET_ID_WEHO,
+      sheetTitle: WORKPLACE_TAB,
+      type: "WEHO_WORKPLACE",
+    };
+  }
   if (flag === "defentLA") {
     if (!process.env.SPREADSHEET_ID_LA)
       throw new Error("Missing env variable: SPREADSHEET_ID_LA");
@@ -141,7 +166,7 @@ function getHeaders(type) {
       "Household Language",
     ];
   }
-  return [
+  const weho = [
     ...base,
     "Gender",
     "Identity",
@@ -151,12 +176,27 @@ function getHeaders(type) {
     "Ethnicity",
     "Household Language",
   ];
+  if (type === "WEHO_WORKPLACE") {
+    return [
+      ...weho,
+      "Workplace Address",
+      "Workplace (street list match)",
+      "Business Name",
+      "Miles From WeHo City Hall",
+    ];
+  }
+  return weho;
 }
 
 /** Build the ordered row ARRAY from an order DOC. (UNCHANGED) */
 function orderToRow(order, type, when) {
   const d = order.demographics || {};
-  const city = type === "LA" ? "Los Angeles" : "West Hollywood";
+  const city =
+    type === "LA"
+      ? "Los Angeles"
+      : type === "WEHO_WORKPLACE"
+        ? order.mailingCity || "" // workers live outside WeHo: their real city
+        : "West Hollywood";
   const created = when
     ? new Date(when).toISOString()
     : order.createdAt
@@ -187,7 +227,7 @@ function orderToRow(order, type, when) {
     ];
   }
 
-  return [
+  const wehoRow = [
     ...base,
     d.gender || "",
     d.identity || "",
@@ -197,6 +237,17 @@ function orderToRow(order, type, when) {
     joinMulti(d.ethnicity),
     joinMulti(d.household_language),
   ];
+  if (type === "WEHO_WORKPLACE") {
+    const w = order.workplace || {};
+    return [
+      ...wehoRow,
+      w.address || "",
+      w.matchedAddress || "",
+      w.name || "",
+      order.distanceMiles ?? "",
+    ];
+  }
+  return wehoRow;
 }
 
 /* ++ ADDED: memoise the tab/header check. A tab that exists cannot stop
@@ -297,7 +348,10 @@ export async function appendOrderRow(order, flag) {
  * ------------------------------------------------------------------ */
 export async function appendSingleAndMark(order, flag) {
   try {
-    await appendRowsBatch([{ order, when: order.createdAt }], flag);
+    await appendRowsBatch(
+      [{ order, when: order.createdAt }],
+      sheetKeyOf(order, flag),
+    );
     await OrderModel.updateOne(
       { _id: order._id },
       {
@@ -344,10 +398,10 @@ export async function flushPendingSheets({ limit = 500 } = {}) {
     .limit(limit)
     .lean();
 
-  const byFlag = { defentLA: [], defentWeho: [] };
-  const idsByFlag = { defentLA: [], defentWeho: [] };
+  const byFlag = { defentLA: [], defentWeho: [], [WORKPLACE_SHEET_KEY]: [] };
+  const idsByFlag = { defentLA: [], defentWeho: [], [WORKPLACE_SHEET_KEY]: [] };
   for (const o of pendingOrders) {
-    const flag = o.source === "Defent La" ? "defentLA" : "defentWeho";
+    const flag = sheetKeyOf(o);
     byFlag[flag].push({ order: o, when: o.createdAt });
     idsByFlag[flag].push(o._id);
   }
@@ -382,12 +436,12 @@ export async function flushPendingSheets({ limit = 500 } = {}) {
     .populate("orderId")
     .lean();
 
-  const rByFlag = { defentLA: [], defentWeho: [] };
-  const rIdsByFlag = { defentLA: [], defentWeho: [] };
+  const rByFlag = { defentLA: [], defentWeho: [], [WORKPLACE_SHEET_KEY]: [] };
+  const rIdsByFlag = { defentLA: [], defentWeho: [], [WORKPLACE_SHEET_KEY]: [] };
   for (const r of pendingRenewals) {
     const o = r.orderId;
     if (!o) continue;
-    const flag = o.source === "Defent La" ? "defentLA" : "defentWeho";
+    const flag = sheetKeyOf(o);
     rByFlag[flag].push({ order: o, when: r.createdAt }); // renewal timestamp
     rIdsByFlag[flag].push(r._id);
   }

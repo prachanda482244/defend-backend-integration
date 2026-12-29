@@ -76,10 +76,27 @@ const orderSchema = new Schema(
       lng: { type: Number, default: null },
       place: { type: String, default: "" }, // Census Incorporated Place
       boundaryCheck: { type: String, default: "" }, // "pass" (rejects never persist)
+      rule: { type: String, default: "" }, // "census_la" | "weho_street_list" | "weho_workplace"
     },
 
     shopifySync: { type: syncStateSchema, default: () => ({}) },
     sheetSync: { type: syncStateSchema, default: () => ({}) },
+
+    /* ++ WORK IN WEST HOLLYWOOD ++  (purely additive)
+     *  eligibility  "resident"  -> lives in WeHo (or LA program) — every
+     *                              order before this feature
+     *               "workplace" -> works at a WeHo street-list address,
+     *                              home within WORKPLACE_MAX_MILES
+     *  Workplace orders keep source "Defent Weho", so renewals, dedupe and
+     *  the Shopify product are exactly the WEHO ones. */
+    eligibility: { type: String, default: "resident" },
+    workplace: {
+      address: { type: String, default: "" }, // as typed on WordPress
+      matchedAddress: { type: String, default: "" }, // street-list match
+      name: { type: String, default: "" }, // business name (optional)
+      listStatus: { type: String, default: "" }, // "in" | "partial"
+    },
+    distanceMiles: { type: Number, default: null }, // home -> WeHo City Hall
 
     /* ============================================================== *
      *  ++ ADDED (purely additive — existing docs are unaffected;

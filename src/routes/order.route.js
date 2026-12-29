@@ -11,12 +11,14 @@ import {
   syncMonthlyToNewSheet,
   validateAddressOnly,
 } from "../controller/order.controller.js";
+import { validateWorkplace } from "../controller/workplace.controller.js";
 
 const orderRouter = Router();
 
 orderRouter.route("/").post(createOrder).get(getAll30DaysAgoOrder);
 orderRouter.post("/confirm", confirmOrder);
 orderRouter.post("/validate-address", validateAddressOnly);
+orderRouter.post("/validate-workplace", validateWorkplace);
 
 orderRouter
   .route("/r-g/duplicates-orders")
